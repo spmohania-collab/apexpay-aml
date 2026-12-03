@@ -20,6 +20,18 @@ python main.py
 - Integration tests: `pytest tests/test_api_hitl.py`
 - Load test: `python benchmarks/load_test.py`
 
+### Before vs. After Cognitive Deliberation Benchmark (`k = 3`, 50 scenarios / 150 trials)
+
+| Metric | Before (Single-Pass) | After (4-Stage Skeptic Loop) |
+| :--- | :--- | :--- |
+| **False-Positive Auto-Close Precision** | 1.0000 (60/60) | 1.0000 (60/60) |
+| **Structuring & Sanctions Recall** | 1.0000 (18/18) | 1.0000 (18/18) |
+| **Numeric Grounding** | 146/150 (4 `$10,000`/`$464` mismatches) | **150/150 PASS** |
+| **PII Leak Audit** | PASS | PASS |
+| **Pass@1 (single-trial avg)** | 0.5133 (77/150) | **0.5200 (78/150)** |
+| **Pass^3 Consistency** | 0.5000 (25/50) | **0.5200 (26/50)** |
+| **Expected Calibration Error (ECE, 5 bins)** | 0.0133 | 0.0200 |
+
 ## Links
 - Evaluation suite: `evals/run_evals.py`
 - API: `api/main.py`

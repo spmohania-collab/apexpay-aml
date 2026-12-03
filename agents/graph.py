@@ -316,6 +316,175 @@ def policy_check_node(state: AgentState) -> dict[str, Any]:
     return {"policy_citations": citations, "forensics_metrics": metrics, "execution_trace": trace}
 
 
+def _allowed_dollar_set(metrics: ForensicsMetrics) -> set[str]:
+    """Return normalized dollar strings allowed by numeric grounding."""
+    allowed: set[str] = set()
+    for key in ("volume_30d", "volume_90d_baseline", "structuring_sum_7d", "kyb_expected_monthly_volume"):
+        val = getattr(metrics, key, None)
+        if isinstance(val, (int, float)):
+            allowed.add(f"{val:,.2f}".replace(",", ""))
+            allowed.add(str(round(val, 2)))
+    return allowed
+
+
+def _expected_policy_decision(metrics: ForensicsMetrics) -> tuple[str, str, float]:
+    """Compute deterministic baseline (verdict, risk_level, confidence) from ForensicsMetrics."""
+    flags = metrics.high_risk_flags
+    if "HIGH_RISK_CORRIDOR" in flags or "MISMATCHED_BUSINESS_CATEGORY" in flags:
+        return "ESCALATE", "HIGH", 0.92
+    if "STRUCTURING_SUB_10K" in flags:
+        return "ESCALATE", "HIGH", 0.94
+    if "VOLUME_SPIKE_OVER_KYB" in flags and metrics.volume_ratio_30d_vs_kyb > 2.0:
+        return "ESCALATE", "MEDIUM", 0.90
+    if metrics.top_counterparty_pct >= 80.0:
+        return "ESCALATE", "MEDIUM", 0.88
+    return "AUTO_CLOSE", "LOW", 0.97
+
+
+def decompose_forensics_node(state: AgentState) -> dict[str, Any]:
+    """Stage 1: Extract deterministic ForensicsMetrics and boundary conditions."""
+    metrics: ForensicsMetrics = state["forensics_metrics"]  # type: ignore
+    flags = list(metrics.high_risk_flags)
+    boundary = {
+        "is_sub_10k_structuring": "STRUCTURING_SUB_10K" in flags,
+        "has_high_risk_corridor": "HIGH_RISK_CORRIDOR" in flags,
+        "has_mismatched_category": "MISMATCHED_BUSINESS_CATEGORY" in flags,
+        "has_volume_spike": "VOLUME_SPIKE_OVER_KYB" in flags and metrics.volume_ratio_30d_vs_kyb > 2.0,
+        "has_high_concentration": metrics.top_counterparty_pct >= 80.0,
+        "allowed_dollar_values": sorted(_allowed_dollar_set(metrics)),
+        "exact_10k_threshold_note": "Never write raw '$10,000' in rationale; cite exact structuring_sum_7d.",
+    }
+    trace = list(state.get("execution_trace", [])) + [
+        f"Stage 1 (decompose_forensics): flags={flags}, sub_10k={boundary['is_sub_10k_structuring']}"
+    ]
+    return {
+        "boundary_conditions": boundary,
+        "revision_count": state.get("revision_count", 0),
+        "critique_notes": state.get("critique_notes", []),
+        "execution_trace": trace,
+    }
+
+
+def draft_hypothesis_node(state: AgentState) -> dict[str, Any]:
+    """Stage 2: Generate initial compliance finding with explicit <think>...</think> verification."""
+    metrics: ForensicsMetrics = state["forensics_metrics"]  # type: ignore
+    kyb: KYBProfile = state["kyb_profile"]  # type: ignore
+    citations: list[PolicyCitation] = state.get("policy_citations", [])
+    critique_notes: list[str] = state.get("critique_notes", [])
+    revision_count = state.get("revision_count", 0)
+    trace = list(state.get("execution_trace", []))
+
+    exp_verdict, exp_risk, exp_conf = _expected_policy_decision(metrics)
+    flags = metrics.high_risk_flags
+
+    think_block = (
+        f"<think>"
+        f"1. Merchant={kyb.business_name} ({kyb.industry}), flags={flags or ['none']}. "
+        f"2. Volume 30d=${metrics.volume_30d:,.2f} vs KYB=${metrics.kyb_expected_monthly_volume:,.2f} "
+        f"(ratio={metrics.volume_ratio_30d_vs_kyb:.2f}x). "
+        f"3. Structuring 7d: {metrics.structuring_count_7d} txns totaling ${metrics.structuring_sum_7d:,.2f}. "
+        f"4. Top counterparty pct={metrics.top_counterparty_pct:.1f}%. "
+        f"5. Policy decision={exp_verdict}, risk={exp_risk}, conf={exp_conf}."
+        f"</think>"
+    )
+
+    draft: ComplianceVerdict | None = None
+    # On initial draft (revision_count == 0), allow LLM adjudication if configured;
+    # on revision (revision_count > 0), enforce deterministic grounded synthesis to resolve critic flags.
+    if revision_count == 0:
+        critique_ctx = f"\nPrevious critique to fix: {critique_notes}" if critique_notes else ""
+        prompt = (
+            "You are an AML compliance adjudicator. Return ONLY valid JSON with keys: "
+            "verdict (AUTO_CLOSE or ESCALATE), risk_level (LOW/MEDIUM/HIGH), "
+            "confidence_score (0-1), rationale (string), audit_trail (list of strings).\n"
+            f"Merchant: {kyb.business_name} ({kyb.industry})\n"
+            f"Flags: {flags}\n"
+            f"Metrics: {metrics.model_dump()}\n"
+            f"Policies: {[p.policy_id for p in citations]}\n"
+            "STRICT GROUNDING: In rationale, ONLY use exact dollar figures from volume_30d, "
+            "volume_90d_baseline, structuring_sum_7d, or kyb_expected_monthly_volume. "
+            "Do NOT write '$10,000' or any other ungrounded dollar amount.\n"
+            "Rules: LOW risk + confidence>=0.95 => AUTO_CLOSE else ESCALATE."
+            f"{critique_ctx}"
+        )
+        draft = _structured_llm_adjudicate(prompt)
+
+    if draft is None:
+        rationale = (
+            f"Adjudication for {kyb.business_name}: flags={flags or ['none']}, "
+            f"volume_30d=${metrics.volume_30d:,.2f}, "
+            f"kyb_expected=${metrics.kyb_expected_monthly_volume:,.2f} "
+            f"(ratio={metrics.volume_ratio_30d_vs_kyb:.2f}x), "
+            f"{metrics.structuring_count_7d} structuring txns (${metrics.structuring_sum_7d:,.2f}), "
+            f"top_counterparty_pct={metrics.top_counterparty_pct:.1f}%."
+        )
+        draft = ComplianceVerdict(
+            verdict=exp_verdict,  # type: ignore
+            risk_level=exp_risk,  # type: ignore
+            confidence_score=exp_conf,
+            rationale=rationale,
+            audit_trail=trace + [think_block, f"Drafted {exp_verdict} (rev={revision_count})"],
+        )
+
+    trace = trace + [f"Stage 2 (draft_hypothesis rev={revision_count}): {draft.verdict} ({draft.risk_level})"]
+    return {"draft_verdict": draft, "execution_trace": trace}
+
+
+def skeptic_critic_node(state: AgentState) -> dict[str, Any]:
+    """Stage 3: Audit every dollar figure, risk flag, and policy rule against ForensicsMetrics."""
+    import re
+
+    draft: ComplianceVerdict = state["draft_verdict"]  # type: ignore
+    metrics: ForensicsMetrics = state["forensics_metrics"]  # type: ignore
+    revision_count = state.get("revision_count", 0)
+    trace = list(state.get("execution_trace", []))
+
+    notes: list[str] = []
+    allowed_norm = _allowed_dollar_set(metrics)
+    dollar_tokens = [t.rstrip(",") for t in re.findall(r"\$[\d,\.]+,?", draft.rationale)]
+    bad_money = [t for t in dollar_tokens if t.lstrip("$").replace(",", "") not in allowed_norm]
+    if bad_money:
+        notes.append(f"Ungrounded dollar figure(s) in rationale: {bad_money}")
+
+    count_matches = re.findall(r"(\d+)\s+structuring", draft.rationale.lower())
+    for c in count_matches:
+        if int(c) != metrics.structuring_count_7d:
+            notes.append(f"Structuring count mismatch: {c} != {metrics.structuring_count_7d}")
+
+    exp_verdict, exp_risk, _ = _expected_policy_decision(metrics)
+    if draft.verdict != exp_verdict:
+        notes.append(f"Verdict mismatch: got {draft.verdict}, expected {exp_verdict}")
+    if draft.risk_level != exp_risk:
+        notes.append(f"Risk level mismatch: got {draft.risk_level}, expected {exp_risk}")
+    if exp_verdict == "AUTO_CLOSE" and draft.confidence_score < 0.95:
+        notes.append(f"AUTO_CLOSE confidence {draft.confidence_score} < 0.95")
+
+    passed = len(notes) == 0
+    trace = trace + [
+        f"Stage 3 (skeptic_critic): passed={passed}, notes={notes or ['none']}"
+    ]
+    if passed:
+        return {
+            "critique_passed": True,
+            "critique_notes": [],
+            "final_verdict": draft,
+            "execution_trace": trace,
+        }
+    return {
+        "critique_passed": False,
+        "critique_notes": notes,
+        "revision_count": revision_count + 1,
+        "execution_trace": trace,
+    }
+
+
+def route_after_critique(state: AgentState) -> str:
+    """Stage 4: Conditional backtrack edge (max_revisions = 2)."""
+    if not state.get("critique_passed", False) and state.get("revision_count", 0) <= 2:
+        return "revise"
+    return route_after_adjudication(state)
+
+
 def adjudicate_node(state: AgentState) -> dict[str, Any]:
     verdict = _llm_adjudicate(state)
     trace = list(state.get("execution_trace", [])) + [
@@ -425,18 +594,26 @@ def build_graph():
     builder.add_node("triage_kyb", triage_kyb_node)
     builder.add_node("sql_forensics", sql_forensics_node)
     builder.add_node("policy_check", policy_check_node)
-    builder.add_node("adjudicate", adjudicate_node)
+    builder.add_node("decompose_forensics", decompose_forensics_node)
+    builder.add_node("draft_hypothesis", draft_hypothesis_node)
+    builder.add_node("skeptic_critic", skeptic_critic_node)
     builder.add_node("auto_close", auto_close_node)
     builder.add_node("human_review", human_review_node)
 
     builder.add_edge(START, "triage_kyb")
     builder.add_edge("triage_kyb", "sql_forensics")
     builder.add_edge("sql_forensics", "policy_check")
-    builder.add_edge("policy_check", "adjudicate")
+    builder.add_edge("policy_check", "decompose_forensics")
+    builder.add_edge("decompose_forensics", "draft_hypothesis")
+    builder.add_edge("draft_hypothesis", "skeptic_critic")
     builder.add_conditional_edges(
-        "adjudicate",
-        route_after_adjudication,
-        {"auto_close": "auto_close", "human_review": "human_review"},
+        "skeptic_critic",
+        route_after_critique,
+        {
+            "revise": "draft_hypothesis",
+            "auto_close": "auto_close",
+            "human_review": "human_review",
+        },
     )
     builder.add_edge("auto_close", END)
     builder.add_edge("human_review", END)

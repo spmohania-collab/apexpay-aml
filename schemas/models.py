@@ -68,6 +68,11 @@ class AgentState(TypedDict, total=False):
     kyb_profile: KYBProfile | None
     forensics_metrics: ForensicsMetrics | None
     policy_citations: list[PolicyCitation]
+    boundary_conditions: dict[str, Any]
+    draft_verdict: ComplianceVerdict | None
+    critique_notes: list[str]
+    critique_passed: bool
+    revision_count: int
     final_verdict: ComplianceVerdict | None
     execution_trace: list[str]
     human_decision: dict[str, Any] | None
