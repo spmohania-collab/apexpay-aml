@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import random
 import re
 import sys
 from pathlib import Path
@@ -43,7 +45,49 @@ def _numeric_tokens(text: str) -> set[str]:
     return set(re.findall(r"\d[\d,\.]*", text))
 
 
-def run_evals() -> int:
+def _check_numeric_grounding(verdict, metrics) -> tuple[list[str], bool]:
+    if verdict is None or metrics is None:
+        return [], True
+    money_allowed = set()
+    for key in ("volume_30d", "volume_90d_baseline", "structuring_sum_7d", "kyb_expected_monthly_volume"):
+        val = getattr(metrics, key, None)
+        if isinstance(val, (int, float)):
+            money_allowed.add(f"{val:,.2f}")
+            money_allowed.add(str(round(val, 2)))
+    money_allowed.add(f"{metrics.structuring_sum_7d:,.2f}")
+    dollar_tokens = [t.rstrip(",") for t in re.findall(r"\$[\d,\.]+,?", verdict.rationale)]
+    allowed_norm = {m.lstrip("$").replace(",", "") for m in money_allowed}
+    bad_money = [t for t in dollar_tokens if t.lstrip("$").replace(",", "") not in allowed_norm]
+    count_ok = True
+    count_matches = re.findall(r"(\d+)\s+structuring", verdict.rationale.lower())
+    for c in count_matches:
+        if int(c) != metrics.structuring_count_7d:
+            count_ok = False
+    return bad_money, count_ok
+
+
+def _compute_ece(confidences: list[float], accuracies: list[float], n_bins: int = 5) -> float:
+    if not confidences:
+        return 0.0
+    total = len(confidences)
+    ece = 0.0
+    for b in range(n_bins):
+        low = b / n_bins
+        high = (b + 1) / n_bins
+        indices = [
+            i
+            for i, c in enumerate(confidences)
+            if (low <= c < high) or (b == n_bins - 1 and c == 1.0)
+        ]
+        if not indices:
+            continue
+        avg_conf = sum(confidences[i] for i in indices) / len(indices)
+        avg_acc = sum(accuracies[i] for i in indices) / len(indices)
+        ece += (len(indices) / total) * abs(avg_acc - avg_conf)
+    return ece
+
+
+def run_evals(k: int = 3) -> int:
     conn = connect()
     cur = conn.cursor()
     cur.execute("SELECT alert_id, merchant_id, triggered_txn_id, trigger_reason FROM alerts")
@@ -52,44 +96,68 @@ def run_evals() -> int:
 
     results = []
     failures = []
+    scenario_trials: dict[str, list[bool]] = {}
+    confidences: list[float] = []
+    accuracies: list[float] = []
 
-    for row in rows:
-        if hasattr(row, "keys"):
-            alert_id = row["alert_id"]
-            merchant_id = row["merchant_id"]
-            triggered_txn_id = row["triggered_txn_id"]
-            reason = row["trigger_reason"]
-        else:
-            alert_id, merchant_id, triggered_txn_id, reason = row
+    for trial in range(k):
+        rng = random.Random(42 + trial)
+        trial_rows = list(rows)
+        rng.shuffle(trial_rows)
 
-        initial_state = {
-            "alert_id": alert_id,
-            "merchant_id": merchant_id,
-            "triggered_txn_id": triggered_txn_id,
-            "execution_trace": [],
-        }
-        config = {"configurable": {"thread_id": f"eval-{alert_id}"}}
-        result = GRAPH.invoke(initial_state, config=config)
+        for row in trial_rows:
+            if hasattr(row, "keys"):
+                alert_id = row["alert_id"]
+                merchant_id = row["merchant_id"]
+                triggered_txn_id = row["triggered_txn_id"]
+                reason = row["trigger_reason"]
+            else:
+                alert_id, merchant_id, triggered_txn_id, reason = row
 
-        interrupted = "__interrupt__" in result
-        if interrupted:
-            result = GRAPH.invoke(Command(resume={"decision": "approve_escalation", "reviewer": "EVAL"}), config=config)
-
-        verdict = result.get("final_verdict")
-        status = result.get("alert_status_update")
-        metrics = result.get("forensics_metrics")
-
-        expected_auto = _is_expected_auto_close(alert_id, reason)
-        results.append(
-            {
+            initial_state = {
                 "alert_id": alert_id,
-                "expected_auto": expected_auto,
-                "status": status,
-                "interrupted": interrupted,
-                "verdict": verdict,
-                "metrics": metrics,
+                "merchant_id": merchant_id,
+                "triggered_txn_id": triggered_txn_id,
+                "execution_trace": [],
             }
-        )
+            config = {"configurable": {"thread_id": f"eval-{alert_id}-t{trial}"}}
+            result = GRAPH.invoke(initial_state, config=config)
+
+            interrupted = "__interrupt__" in result
+            if interrupted:
+                result = GRAPH.invoke(
+                    Command(resume={"decision": "approve_escalation", "reviewer": "EVAL"}),
+                    config=config,
+                )
+
+            verdict = result.get("final_verdict")
+            status = result.get("alert_status_update")
+            metrics = result.get("forensics_metrics")
+            expected_auto = _is_expected_auto_close(alert_id, reason)
+
+            bad_money, count_ok = _check_numeric_grounding(verdict, metrics)
+            decision_ok = (status == "AUTO_CLOSED") if expected_auto else (status == "ESCALATED")
+            trial_passed = decision_ok and not bad_money and count_ok
+
+            scenario_trials.setdefault(alert_id, []).append(trial_passed)
+            conf = float(getattr(verdict, "confidence", 0.5)) if verdict is not None else 0.5
+            conf = max(0.0, min(1.0, conf))
+            confidences.append(conf)
+            accuracies.append(1.0 if trial_passed else 0.0)
+
+            results.append(
+                {
+                    "alert_id": alert_id,
+                    "trial": trial,
+                    "expected_auto": expected_auto,
+                    "status": status,
+                    "interrupted": interrupted,
+                    "verdict": verdict,
+                    "metrics": metrics,
+                    "bad_money": bad_money,
+                    "count_ok": count_ok,
+                }
+            )
 
     # 1. False-positive auto-close precision
     auto_closed = [r for r in results if r["status"] == "AUTO_CLOSED"]
@@ -114,32 +182,12 @@ def run_evals() -> int:
     # 3. Numeric grounding check (dollar figures and transaction counts)
     grounding_failures = 0
     for r in results:
-        verdict = r["verdict"]
-        metrics = r["metrics"]
-        if verdict is None or metrics is None:
-            continue
-        money_allowed = set()
-        for key in ("volume_30d", "volume_90d_baseline", "structuring_sum_7d", "kyb_expected_monthly_volume"):
-            val = getattr(metrics, key, None)
-            if isinstance(val, (int, float)):
-                money_allowed.add(f"{val:,.2f}")
-                money_allowed.add(str(round(val, 2)))
-        money_allowed.add(f"{metrics.structuring_sum_7d:,.2f}")
-        dollar_tokens = [t.rstrip(",") for t in re.findall(r"\$[\d,\.]+,?", verdict.rationale)]
-        bad_money = [t for t in dollar_tokens if t.lstrip("$").replace(",", "") not in {m.lstrip("$").replace(",", "") for m in money_allowed}]
-        # transaction count check
-        count_ok = True
-        if str(metrics.structuring_count_7d) in verdict.rationale:
-            pass
-        # also ensure structuring count not contradicted
-        count_matches = re.findall(r"(\d+)\s+structuring", verdict.rationale.lower())
-        for c in count_matches:
-            if int(c) != metrics.structuring_count_7d:
-                count_ok = False
+        bad_money = r["bad_money"]
+        count_ok = r["count_ok"]
         if bad_money or not count_ok:
             grounding_failures += 1
             if grounding_failures <= 5:
-                print(f"  Grounding mismatch in {r['alert_id']}: dollars={bad_money} count_ok={count_ok}")
+                print(f"  Grounding mismatch in {r['alert_id']} (trial {r['trial']}): dollars={bad_money} count_ok={count_ok}")
     print(f"Numeric Grounding: {len(results) - grounding_failures}/{len(results)} pass")
     if grounding_failures:
         failures.append(f"{grounding_failures} rationale(s) contain ungrounded numbers")
@@ -173,6 +221,23 @@ def run_evals() -> int:
     if leak_found:
         failures.append("Raw PII found in LLM prompt payloads")
 
+    # 5. Pass@1, Pass^k Consistency, and Expected Calibration Error (ECE)
+    total_trials = len(accuracies)
+    pass_at_1 = sum(accuracies) / total_trials if total_trials else 1.0
+    total_scenarios = len(scenario_trials)
+    all_k_pass = sum(1 for outcomes in scenario_trials.values() if all(outcomes))
+    empirical_pass_k = all_k_pass / total_scenarios if total_scenarios else 1.0
+    theoretical_pass_k = pass_at_1 ** k
+    pass_k_gap = empirical_pass_k - theoretical_pass_k
+    ece = _compute_ece(confidences, accuracies, n_bins=5)
+
+    print(f"Pass@1 (single-trial avg): {pass_at_1:.4f} ({int(sum(accuracies))}/{total_trials})")
+    print(
+        f"Pass^{k} Consistency: {empirical_pass_k:.4f} ({all_k_pass}/{total_scenarios} scenarios) "
+        f"| Theoretical (Pass@1)^{k}: {theoretical_pass_k:.4f} | Gap: {pass_k_gap:+.4f}"
+    )
+    print(f"Expected Calibration Error (ECE, 5 bins): {ece:.4f}")
+
     print("\n" + "=" * 60)
     if failures:
         print("FAILURES:")
@@ -183,5 +248,14 @@ def run_evals() -> int:
     return 0
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run ApexPay AML evaluation suite.")
+    parser.add_argument("--k", type=int, default=3, help="Number of stochastic trials per scenario (default: 3)")
+    args = parser.parse_args()
+    if args.k < 1:
+        parser.error("--k must be >= 1")
+    return run_evals(k=args.k)
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_evals())
+    raise SystemExit(main())
