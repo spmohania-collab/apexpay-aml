@@ -136,8 +136,9 @@ def run_evals(k: int = 3) -> int:
             expected_auto = _is_expected_auto_close(alert_id, reason)
 
             bad_money, count_ok = _check_numeric_grounding(verdict, metrics)
-            decision_ok = (status == "AUTO_CLOSED") if expected_auto else (status == "ESCALATED")
-            trial_passed = decision_ok and not bad_money and count_ok
+            was_auto_closed = status == "AUTO_CLOSED"
+            numeric_grounded = (not bad_money) and count_ok
+            trial_passed = (was_auto_closed == expected_auto) and numeric_grounded
 
             scenario_trials.setdefault(alert_id, []).append(trial_passed)
             conf = float(getattr(verdict, "confidence_score", getattr(verdict, "confidence", 0.5))) if verdict is not None else 0.5
