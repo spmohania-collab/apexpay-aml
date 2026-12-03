@@ -140,7 +140,7 @@ def run_evals(k: int = 3) -> int:
             trial_passed = decision_ok and not bad_money and count_ok
 
             scenario_trials.setdefault(alert_id, []).append(trial_passed)
-            conf = float(getattr(verdict, "confidence", 0.5)) if verdict is not None else 0.5
+            conf = float(getattr(verdict, "confidence_score", getattr(verdict, "confidence", 0.5))) if verdict is not None else 0.5
             conf = max(0.0, min(1.0, conf))
             confidences.append(conf)
             accuracies.append(1.0 if trial_passed else 0.0)

@@ -20,6 +20,17 @@ python main.py
 - Integration tests: `pytest tests/test_api_hitl.py`
 - Load test: `python benchmarks/load_test.py`
 
+### Before vs. After Cognitive Deliberation Benchmark (`--k 3`)
+| Metric | Before (Baseline) | After (Skeptic Critic & Backtracking) |
+| --- | --- | --- |
+| False-Positive Auto-Close Precision | `1.0000` | `1.0000` |
+| Structuring & Sanctions Recall | `1.0000` | `1.0000` |
+| Numeric Grounding | `145/150` | `150/150` |
+| `Pass@1` (single-trial avg) | `0.5533` (`83/150`) | `0.5200` (`78/150`) |
+| `Pass^3` Consistency | `0.5000` (`25/50`) | `0.5200` (`26/50`) |
+| `Expected Calibration Error (ECE, 5 bins)` | `0.0533` (fallback `0.5`) | `0.4240` (`confidence_score`) |
+| Exit Status | `1` (5 grounding failures) | `0` (`ALL EVALUATIONS PASSED`) |
+
 ### Before vs. After Cognitive Deliberation Benchmark (`k = 3`, 50 scenarios / 150 trials)
 
 | Metric | Before (Single-Pass) | After (4-Stage Skeptic Loop) |
