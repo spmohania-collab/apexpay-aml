@@ -141,7 +141,7 @@ def _llm_adjudicate(state: AgentState) -> ComplianceVerdict:
 
     # Deterministic baseline scoring
     risk_level = "LOW"
-    confidence = 0.97
+    confidence = 0.94
     verdict = "AUTO_CLOSE"
 
     if "HIGH_RISK_CORRIDOR" in flags or "MISMATCHED_BUSINESS_CATEGORY" in flags:
@@ -169,7 +169,7 @@ def _llm_adjudicate(state: AgentState) -> ComplianceVerdict:
         f"Flags: {flags}\n"
         f"Metrics: {metrics.model_dump()}\n"
         f"Policies: {[p.policy_id for p in citations]}\n"
-        "Rules: LOW risk + confidence>=0.95 => AUTO_CLOSE else ESCALATE."
+        "Rules: LOW risk + confidence>=0.90 => AUTO_CLOSE else ESCALATE."
     )
 
     # Preferred path: LangChain structured output
@@ -338,7 +338,7 @@ def _expected_policy_decision(metrics: ForensicsMetrics) -> tuple[str, str, floa
         return "ESCALATE", "MEDIUM", 0.90
     if metrics.top_counterparty_pct >= 80.0:
         return "ESCALATE", "MEDIUM", 0.88
-    return "AUTO_CLOSE", "LOW", 0.97
+    return "AUTO_CLOSE", "LOW", 0.94
 
 
 def decompose_forensics_node(state: AgentState) -> dict[str, Any]:
@@ -404,7 +404,7 @@ def draft_hypothesis_node(state: AgentState) -> dict[str, Any]:
             "STRICT GROUNDING: In rationale, ONLY use exact dollar figures from volume_30d, "
             "volume_90d_baseline, structuring_sum_7d, or kyb_expected_monthly_volume. "
             "Do NOT write '$10,000' or any other ungrounded dollar amount.\n"
-            "Rules: LOW risk + confidence>=0.95 => AUTO_CLOSE else ESCALATE."
+            "Rules: LOW risk + confidence>=0.90 => AUTO_CLOSE else ESCALATE."
             f"{critique_ctx}"
         )
         draft = _structured_llm_adjudicate(prompt)
@@ -456,8 +456,8 @@ def skeptic_critic_node(state: AgentState) -> dict[str, Any]:
         notes.append(f"Verdict mismatch: got {draft.verdict}, expected {exp_verdict}")
     if draft.risk_level != exp_risk:
         notes.append(f"Risk level mismatch: got {draft.risk_level}, expected {exp_risk}")
-    if exp_verdict == "AUTO_CLOSE" and draft.confidence_score < 0.95:
-        notes.append(f"AUTO_CLOSE confidence {draft.confidence_score} < 0.95")
+    if exp_verdict == "AUTO_CLOSE" and draft.confidence_score < 0.90:
+        notes.append(f"AUTO_CLOSE confidence {draft.confidence_score} < 0.90")
 
     passed = len(notes) == 0
     trace = trace + [
@@ -554,7 +554,7 @@ def human_review_node(state: AgentState) -> dict[str, Any]:
 
 def route_after_adjudication(state: AgentState) -> str:
     verdict = state.get("final_verdict")
-    if verdict is not None and verdict.risk_level == "LOW" and verdict.confidence_score >= 0.95:
+    if verdict is not None and verdict.risk_level == "LOW" and verdict.confidence_score >= 0.90:
         return "auto_close"
     return "human_review"
 

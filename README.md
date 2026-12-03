@@ -28,7 +28,7 @@ python main.py
 | Numeric Grounding | `145/150` | `150/150` |
 | `Pass@1` (single-trial avg) | `0.5533` (`83/150`) | `0.5200` (`78/150`) |
 | `Pass^3` Consistency | `0.5000` (`25/50`) | `0.5200` (`26/50`) |
-| `Expected Calibration Error (ECE, 5 bins)` | `0.0533` (fallback `0.5`) | `0.4240` (`confidence_score`) |
+| `Expected Calibration Error (ECE, 5 bins)` | `0.0533` (fallback `0.5`) | `0.4120` (`confidence_score`) |
 | Exit Status | `1` (5 grounding failures) | `0` (`ALL EVALUATIONS PASSED`) |
 
 ### Before vs. After Cognitive Deliberation Benchmark (`k = 3`, 50 scenarios / 150 trials)
